@@ -37,7 +37,6 @@ echo "=================================================="
 echo ""
 
 docker compose run --rm \
-    --profile driver \
     -e SPARK_MASTER_URL="${MASTER_URL}" \
     driver \
     /opt/spark/bin/spark-submit \

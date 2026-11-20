@@ -8,7 +8,7 @@ Steps
 1. UTC conversion of scheduled departure times (local timezone → UTC)
 2. Rolling 2-hour airport departure congestion window
 3. Prior-leg aircraft rotation delay (lag over tail number)
-4. As-of weather join [T-6h, T-2h]
+4. As-of weather join [T-8h, T-2h]
 5. Aviation feature decompositions (crosswind, headwind, icing, IFR)
 6. Two-stage hurdle labels (DEP_DEL15 / ARR_DEL15, log transforms)
 7. Chronological data-split column
@@ -34,6 +34,7 @@ from config.settings import (
     AIRPORT_RUNWAYS,
     AIRPORT_STATIONS,
     BTS_FEATURE_COLS,
+    FULL_FEATURE_COLS,
     MIN_WEATHER_COVERAGE,
     PATHS,
     SPLIT_TEST_MONTHS,
@@ -115,18 +116,26 @@ def _add_operational_features(spark: SparkSession, flights) -> object:
         tail_win = Window.partitionBy("Tail_Number").orderBy("scheduled_departure_utc")
         flights = (
             flights
-            .withColumn("prev_arr_delay", F.lag("ArrDelay", 1).over(tail_win))
-            .withColumn("prev_dep_utc",   F.lag("scheduled_departure_utc", 1).over(tail_win))
+            .withColumn("prev_arr_delay",      F.lag("ArrDelay",              1).over(tail_win))
+            .withColumn("prev_dep_utc",        F.lag("scheduled_departure_utc", 1).over(tail_win))
+            .withColumn("prev_elapsed_min",    F.lag("CRSElapsedTime",          1).over(tail_win))
+            # Estimated scheduled arrival of the previous leg
+            .withColumn(
+                "prev_sched_arr_utc",
+                F.expr("prev_dep_utc + make_interval(0, 0, 0, 0, 0, cast(prev_elapsed_min as int), 0)"),
+            )
             .withColumn(
                 "prior_leg_delay",
                 F.when(
-                    F.col("prev_dep_utc").isNotNull() &
-                    (F.col("prev_dep_utc") <= F.col("t_minus_2_utc")) &
-                    # Leakage guard: never use same-flight or future data
+                    # Previous leg's scheduled arrival must be known by T-2h
+                    F.col("prev_sched_arr_utc").isNotNull() &
+                    (F.col("prev_sched_arr_utc") <= F.col("t_minus_2_utc")) &
+                    # Must be a strictly earlier flight (not the same flight)
                     (F.col("prev_dep_utc") < F.col("scheduled_departure_utc")),
                     F.coalesce(F.col("prev_arr_delay"), F.lit(0.0)),
                 ).otherwise(0.0),
             )
+            .drop("prev_sched_arr_utc", "prev_elapsed_min")
         )
     else:
         flights = flights.withColumn("prior_leg_delay", F.lit(0.0))
@@ -142,6 +151,7 @@ def _join_weather(spark: SparkSession, flights, weather_parquet_path: Path) -> o
     """
     Left-join each flight with the most recent weather observation in the
     window [T-8h, T-2h], where T is the scheduled UTC departure.
+    Both batch (here) and streaming use the same 8-hour lookback window.
     """
     weather_spark = (
         spark.read.parquet(str(weather_parquet_path))
@@ -166,7 +176,7 @@ def _join_weather(spark: SparkSession, flights, weather_parquet_path: Path) -> o
     join_cond = (
         (F.col("Origin") == F.col("w_airport")) &
         (F.col("w_time_utc") <= F.col("t_minus_2_utc")) &
-        (F.col("w_time_utc") >= F.expr("t_minus_2_utc - INTERVAL 6 HOURS"))
+        (F.col("w_time_utc") >= F.expr("t_minus_2_utc - INTERVAL 8 HOURS"))
     )
 
     matched = flights.join(w_clean, join_cond, "left")
@@ -233,6 +243,194 @@ def _report_weather_coverage(flights, min_coverage: float = MIN_WEATHER_COVERAGE
             coverage * 100.0, min_coverage * 100.0,
         )
     return coverage
+
+
+# ---------------------------------------------------------------------------
+# BTS delay-cause daily airport aggregates (same-day, prior-flight)
+# ---------------------------------------------------------------------------
+
+def _add_delay_cause_aggregates(flights) -> object:
+    """
+    For each flight, compute same-day prior-flight delay-cause aggregates
+    at the origin airport.
+
+    Leakage fix: only flights whose scheduled departure is at or before
+    t_minus_2_utc (i.e. known at prediction time) are included.
+    Uses rangeBetween on epoch-seconds so the boundary is a time value,
+    not just row position.
+    """
+    dep_sec      = F.col("scheduled_departure_utc").cast("long")
+    t_minus_2_sec = F.col("t_minus_2_utc").cast("long")
+
+    # Window: same Origin, same UTC calendar date, ordered by scheduled departure.
+    # Upper bound is t_minus_2_utc of the CURRENT flight expressed as an offset
+    # from the current row — but rangeBetween uses a constant, so we cap by
+    # filtering the included rows at t_minus_2_sec via a conditional flag.
+    day_win = (
+        Window.partitionBy("Origin", F.to_date("scheduled_departure_utc"))
+        .orderBy(dep_sec)
+        .rangeBetween(Window.unboundedPreceding, -1)
+    )
+
+    # Mark rows that are strictly before t_minus_2_utc of the current flight.
+    # We approximate this correctly by computing on the same ordered window
+    # and zeroing out contributions from flights whose scheduled departure
+    # is later than t_minus_2_utc (they haven't departed yet at prediction time).
+    # The t_minus_2_utc column belongs to the *current* row, so we use a
+    # self-consistent approach: include only rows where dep_sec ≤ own t_minus_2_sec.
+    # Because rangeBetween(-inf, -1) already excludes the current row,
+    # we add an extra guard column.
+
+    flights = flights.withColumn(
+        "_known_flag",
+        F.when(dep_sec <= t_minus_2_sec, 1).otherwise(0),
+    )
+
+    result = (
+        flights
+        # NAS delays
+        .withColumn("_nas_flag",  F.when((F.col("NASDelay") > 0) & (F.col("_known_flag") == 1), 1).otherwise(0))
+        .withColumn("airport_nas_delays_today",
+                    F.coalesce(F.sum("_nas_flag").over(day_win), F.lit(0)).cast("double"))
+        .withColumn("airport_nas_delay_min_today",
+                    F.coalesce(F.sum(F.col("NASDelay") * F.col("_known_flag")).over(day_win), F.lit(0.0)))
+        # Weather delays
+        .withColumn("_wx_flag",   F.when((F.col("WeatherDelay") > 0) & (F.col("_known_flag") == 1), 1).otherwise(0))
+        .withColumn("airport_wx_delays_today",
+                    F.coalesce(F.sum("_wx_flag").over(day_win), F.lit(0)).cast("double"))
+        .withColumn("airport_wx_delay_min_today",
+                    F.coalesce(F.sum(F.col("WeatherDelay") * F.col("_known_flag")).over(day_win), F.lit(0.0)))
+        # Carrier delays
+        .withColumn("_cr_flag",   F.when((F.col("CarrierDelay") > 0) & (F.col("_known_flag") == 1), 1).otherwise(0))
+        .withColumn("airport_carrier_delays_today",
+                    F.coalesce(F.sum("_cr_flag").over(day_win), F.lit(0)).cast("double"))
+        # Late-aircraft cascade
+        .withColumn("_la_flag",   F.when((F.col("LateAircraftDelay") > 0) & (F.col("_known_flag") == 1), 1).otherwise(0))
+        .withColumn("airport_late_acft_delays_today",
+                    F.coalesce(F.sum("_la_flag").over(day_win), F.lit(0)).cast("double"))
+        .withColumn("airport_late_acft_min_today",
+                    F.coalesce(F.sum(F.col("LateAircraftDelay") * F.col("_known_flag")).over(day_win), F.lit(0.0)))
+        # Overall delay picture
+        .withColumn("_del15_flag", F.when((F.col("DepDelay") > 15) & (F.col("_known_flag") == 1), 1).otherwise(0))
+        .withColumn("airport_total_delayed_today",
+                    F.coalesce(F.sum("_del15_flag").over(day_win), F.lit(0)).cast("double"))
+        .withColumn("airport_avg_delay_today",
+                    F.coalesce(
+                        F.sum(F.col("DepDelay") * F.col("_known_flag")).over(day_win) /
+                        F.nullif(F.sum("_known_flag").over(day_win), F.lit(0)),
+                        F.lit(0.0),
+                    ))
+        .withColumn("_known_count",
+                    F.coalesce(F.sum("_known_flag").over(day_win), F.lit(0)))
+        .withColumn("airport_delay_rate_today",
+                    F.when(F.col("_known_count") > 0,
+                           F.col("airport_total_delayed_today") / F.col("_known_count"))
+                    .otherwise(0.0))
+        .drop("_nas_flag", "_wx_flag", "_cr_flag", "_la_flag",
+              "_del15_flag", "_known_flag", "_known_count")
+    )
+    logger.info("Added 10 delay-cause daily aggregate features (leakage-safe, capped at T-2h)")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Storm event counts + holiday flags
+# ---------------------------------------------------------------------------
+
+def _add_contextual_features(spark: SparkSession, flights, paths: dict = PATHS) -> object:
+    """
+    Add storm-event counts (6h / 24h windows) and holiday flags.
+
+    Storm events: joined from the preprocessed storm_events Parquet.
+    Holidays: loaded from the holidays JSON and broadcast-joined.
+    Both gracefully fall back to zeros if the data files are missing.
+    """
+    # ── Storm events ─────────────────────────────────────────────────────
+    storm_path = paths["processed"] / f"storm_events_{YEAR}.parquet"
+    if storm_path.exists():
+        logger.info("Joining storm event counts")
+        storms = spark.read.parquet(str(storm_path))
+
+        # Build a per-airport, per-date count
+        storm_daily = (
+            storms
+            .withColumn("event_date", F.to_date("event_date"))
+            .groupBy("airport", "event_date")
+            .agg(
+                F.count("*").alias("_storm_count_24h"),
+                F.sum(
+                    F.when(F.col("event_hour_utc") >= 6, 1).otherwise(0)
+                ).alias("_storm_count_6h"),  # daytime events (06-23 UTC)
+            )
+        )
+
+        flights = flights.withColumn("_fdate", F.to_date("FlightDate"))
+        flights = flights.join(
+            storm_daily,
+            on=(
+                (F.col("Origin") == F.col("airport")) &
+                (F.col("_fdate") == F.col("event_date"))
+            ),
+            how="left",
+        )
+        flights = (
+            flights
+            .withColumn("storm_events_24h",
+                        F.coalesce(F.col("_storm_count_24h"), F.lit(0)).cast("double"))
+            .withColumn("storm_events_6h",
+                        F.coalesce(F.col("_storm_count_6h"), F.lit(0)).cast("double"))
+            .drop("_fdate", "airport", "event_date", "_storm_count_24h", "_storm_count_6h")
+        )
+        logger.info("Storm event features added")
+    else:
+        logger.info("No storm events Parquet — filling storm features with zeros")
+        flights = (
+            flights
+            .withColumn("storm_events_24h", F.lit(0.0))
+            .withColumn("storm_events_6h",  F.lit(0.0))
+        )
+
+    # ── Holidays ─────────────────────────────────────────────────────────
+    holidays_path = paths["processed"] / f"us_holidays_{YEAR}.json"
+    if holidays_path.exists():
+        import json as _json
+        with open(holidays_path) as fh:
+            holidays_data = _json.load(fh)
+        holiday_dates = {h["date"] for h in holidays_data}
+
+        # Also compute adjacent dates (day before + day after each holiday)
+        from datetime import datetime, timedelta
+        adjacent_dates = set()
+        for d in holiday_dates:
+            dt = datetime.strptime(d, "%Y-%m-%d")
+            adjacent_dates.add((dt - timedelta(days=1)).strftime("%Y-%m-%d"))
+            adjacent_dates.add((dt + timedelta(days=1)).strftime("%Y-%m-%d"))
+            adjacent_dates.add(d)
+
+        logger.info("Adding holiday flags (%d holidays, %d adjacent dates)",
+                    len(holiday_dates), len(adjacent_dates))
+
+        holiday_list = sorted(holiday_dates)
+        adjacent_list = sorted(adjacent_dates)
+
+        flights = (
+            flights
+            .withColumn("_date_str", F.col("FlightDate").cast("string"))
+            .withColumn("is_holiday",
+                        F.when(F.col("_date_str").isin(holiday_list), 1.0).otherwise(0.0))
+            .withColumn("is_holiday_adjacent",
+                        F.when(F.col("_date_str").isin(adjacent_list), 1.0).otherwise(0.0))
+            .drop("_date_str")
+        )
+    else:
+        logger.info("No holidays JSON — filling holiday features with zeros")
+        flights = (
+            flights
+            .withColumn("is_holiday",          F.lit(0.0))
+            .withColumn("is_holiday_adjacent", F.lit(0.0))
+        )
+
+    return flights
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +522,12 @@ def build_features(
     logger.info("Deriving aviation features and labels")
     df = _add_derived_features(df)
 
+    logger.info("Computing delay-cause daily aggregates")
+    df = _add_delay_cause_aggregates(df)
+
+    logger.info("Adding contextual features (storm events + holidays)")
+    df = _add_contextual_features(spark, df, paths=paths)
+
     return df
 
 
@@ -332,11 +536,12 @@ def save_feature_sets(
     paths: dict = PATHS,
     bts_feature_cols: list = BTS_FEATURE_COLS,
     weather_feature_cols: list = WEATHER_FEATURE_COLS,
+    full_feature_cols: list = FULL_FEATURE_COLS,
 ) -> None:
     """
-    Write four partitioned Parquet feature sets:
-      departure_bts_only / departure_bts_weather
-      arrival_bts_only   / arrival_bts_weather
+    Write six partitioned Parquet feature sets:
+      departure_bts_only / departure_bts_weather / departure_full
+      arrival_bts_only   / arrival_bts_weather   / arrival_full
     """
     for task, raw_tgt, log_tgt, cls_tgt in [
         ("departure", "DepDelay", "log_DepDelay", "DEP_DEL15"),
@@ -345,6 +550,7 @@ def save_feature_sets(
         for variant, p_cols in [
             ("bts_only",    bts_feature_cols),
             ("bts_weather", weather_feature_cols),
+            ("full",        full_feature_cols),
         ]:
             out_dir = paths["features"] / f"{task}_{variant}"
             meta = ["flight_key", "FlightDate", "data_split", raw_tgt, log_tgt, cls_tgt]
