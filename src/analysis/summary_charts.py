@@ -38,10 +38,11 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-ALGOS = ["MeanBaseline", "LinearRegression", "RandomForest", "GBTRegressor"]
+ALGOS = ["ZeroBaseline", "MedianBaseline", "MeanBaseline",
+         "LinearRegression", "RandomForest", "GBTRegressor"]
 CONDS = ["bts_only", "bts_weather", "full"]
 TASKS = ["departure", "arrival"]
-COLORS = {"MeanBaseline": "#9e9e9e", "LinearRegression": "#4c72b0",
+COLORS = {"ZeroBaseline": "#d9d9d9", "MedianBaseline": "#bdbdbd", "MeanBaseline": "#9e9e9e", "LinearRegression": "#4c72b0",
           "RandomForest": "#55a868", "GBTRegressor": "#c44e52"}
 
 # Feature name prefixes per family (one-hot features are named "Origin=ATL" etc.)
@@ -108,7 +109,7 @@ def _grouped_bars(abl, metric, ylabel, title, out_dir, name, written):
 def _val_vs_test(abl, out_dir, written):
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
     for ax, task in zip(axes, TASKS):
-        sub = abl[(abl["Task"] == task) & (abl["Algorithm"] != "MeanBaseline")]
+        sub = abl[(abl["Task"] == task) & ~abl["Algorithm"].str.endswith("Baseline")]
         labels = [f"{r.Condition}\n{r.Algorithm.replace('Regressor', '').replace('Regression', '')}"
                   for r in sub.itertuples()]
         xs = list(range(len(sub)))
@@ -149,7 +150,7 @@ def _hurdle(hur, abl, out_dir, written):
         best = []
         for r in hur.itertuples():
             s = abl[(abl["Task"] == r.Task) & (abl["Condition"] == r.Condition)
-                    & (abl["Algorithm"] != "MeanBaseline")]["Test_MAE_min"]
+                    & ~abl["Algorithm"].str.endswith("Baseline")]["Test_MAE_min"]
             best.append(float(s.min()) if len(s) else float("nan"))
         ax.bar([x + 0.2 for x in xs], best, 0.4, label="Best single model", color="#55a868")
         ax.set_ylim(min(best + list(hur["TwoStage_MAE_min"])) * 0.9, None)

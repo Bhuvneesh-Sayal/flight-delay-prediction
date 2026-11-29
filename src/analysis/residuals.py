@@ -61,24 +61,28 @@ def _get_predictions(
     spark: SparkSession,
     model_dir: Path,
     feature_set_dir: Path,
-    target_col: str,
+    task: str,
     sample_frac: float = 0.1,
 ) -> pd.DataFrame:
     """
     Load a saved PipelineModel, run it on the test partition, return a small
-    pandas DataFrame with columns [actual, predicted, error].
+    pandas DataFrame with columns [actual, predicted, error]. "actual" is the
+    model target (departure: minutes late, early = 0; see src.models.targets).
     """
+    from src.models.targets import TARGET_COL, add_target
+
     pipeline_model = PipelineModel.load(str(model_dir))
-    test_df = (
+    test_df = add_target(
         spark.read.parquet(str(feature_set_dir))
         .filter(F.col("data_split") == "test")
-        .sample(fraction=sample_frac, seed=42)
+        .sample(fraction=sample_frac, seed=42),
+        task,
     )
     preds = pipeline_model.transform(test_df)
     pdf = (
         preds
         .select(
-            F.col(target_col).alias("actual"),
+            F.col(TARGET_COL).alias("actual"),
             F.col("prediction").alias("predicted"),
         )
         .toPandas()
@@ -255,7 +259,7 @@ def run_residual_analysis(
                 logger.info("Residual analysis: %s | %s | %s", task, condition, algo)
                 try:
                     pdf = _get_predictions(
-                        spark, model_dir, feature_dir, target_col,
+                        spark, model_dir, feature_dir, task,
                         sample_frac=sample_frac,
                     )
                 except Exception as exc:

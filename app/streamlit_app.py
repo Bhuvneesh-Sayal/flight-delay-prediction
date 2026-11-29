@@ -1,32 +1,38 @@
 """
 app/streamlit_app.py
 ====================
-Two-tab Streamlit UI:
+Flight delay demo built on the real 2025 test split (Nov–Dec flights the
+models never trained on).
 
-  Tab 1 — Instant single-flight prediction
-    Uses the saved hurdle model directly (local Spark, < 1 second).
+  Tab 1 — Test flights
+    Pick a date / route / airline from the test set, see the actual flights
+    with their real model inputs, score them with the saved hurdle model
+    (local Spark) and compare predicted vs actual delay.
 
-  Tab 2 — Real-time Kafka prediction
-    1. User selects a flight and clicks "Predict via Kafka"
-    2. App publishes the flight event to the `flight-events` Kafka topic
-    3. The Spark Structured Streaming pipeline picks it up, scores it,
-       and publishes the result to `delay-predictions`
-    4. App polls `delay-predictions` for the matching flight_key and
-       displays the result (up to 60 s timeout)
+  Tab 2 — Live stream
+    Start the Spark cluster, Kafka and the Structured Streaming job from the
+    UI, replay a test day into Kafka (flights + airport ops events, the same
+    messages as `main.py --steps produce`), and watch the scores arrive on
+    `delay-predictions` next to the actual delays.
 
-    Requires:
-      - docker compose up -d  (Kafka running)
-      - python main.py --steps stream --kafka  (scoring pipeline)
+Data and models are read from FDP_DATA_ROOT, else FDP_VOLUMES in
+spark_docker/.env (the folders the Docker cluster trains into), else
+spark_docker/volumes, else the repo root.
+Kafka is reached at FDP_KAFKA_BOOTSTRAP (default 127.0.0.1:9094, the host
+listener of spark_docker's broker).
 
 Run with:
     streamlit run app/streamlit_app.py
 """
 
+from __future__ import annotations
+
 import json
+import os
 import sys
 import time
 import uuid
-from datetime import date, time as dtime
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -37,473 +43,732 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from config.settings import (
-    AIRPORT_RUNWAYS,
+from app import stream_control as sc  # noqa: E402
+from config.settings import (  # noqa: E402
+    BTS_FEATURE_COLS,
+    DELAY_AGG_FEATURE_COLS,
     KAFKA_FLIGHT_TOPIC,
     KAFKA_SCORES_TOPIC,
     PATHS,
-    TOP_10_AIRPORTS,
+    STREAMING_MODEL_CONDITION,
 )
+from src.models.targets import clips_early  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Page config
+# Locations
 # ---------------------------------------------------------------------------
-st.set_page_config(
-    page_title="Flight Delay Predictor",
-    page_icon="✈️",
-    layout="wide",
-)
+def _compose_volumes() -> Path | None:
+    """FDP_VOLUMES from spark_docker/.env — where the Docker cluster keeps data/models."""
+    env_file = _REPO_ROOT / "spark_docker" / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key == "FDP_VOLUMES" and value.strip():
+                return Path(value.strip()).expanduser().resolve()
+    return None
 
-# ---------------------------------------------------------------------------
-# Shared constants
-# ---------------------------------------------------------------------------
-WEATHER_PRESETS = {
-    "☀️  Clear":         dict(temp=20.0,  dew=-5.0,  wind_speed=4.0,  wind_dir=180.0, visibility=9999.0, slp=1015.0),
-    "⛅  Partly Cloudy":  dict(temp=15.0,  dew=5.0,   wind_speed=7.0,  wind_dir=200.0, visibility=9000.0, slp=1012.0),
-    "🌧️  Rainy":          dict(temp=10.0,  dew=8.0,   wind_speed=10.0, wind_dir=220.0, visibility=4000.0, slp=1005.0),
-    "⛈️  Stormy":         dict(temp=8.0,   dew=7.0,   wind_speed=18.0, wind_dir=250.0, visibility=1500.0, slp=995.0),
-    "🌫️  Foggy":          dict(temp=12.0,  dew=11.0,  wind_speed=3.0,  wind_dir=180.0, visibility=800.0,  slp=1010.0),
-    "❄️  Icy / Snow":     dict(temp=-3.0,  dew=-5.0,  wind_speed=8.0,  wind_dir=300.0, visibility=3000.0, slp=1020.0),
+
+def _data_root() -> Path:
+    env = os.environ.get("FDP_DATA_ROOT", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    vols = _compose_volumes()
+    if vols is not None and (vols / "data" / "features").exists():
+        return vols
+    docker_root = _REPO_ROOT / "spark_docker" / "volumes"
+    if (docker_root / "data" / "features" / "departure_full").exists():
+        return docker_root
+    return _REPO_ROOT
+
+
+DATA_ROOT = _data_root()
+FEATURES_DIR = DATA_ROOT / "data" / "features"
+MODELS_DIR = DATA_ROOT / "models"
+# Paths dict for the producer (it reads features/ and airport_ops_events/)
+UI_PATHS = {**PATHS, "features": FEATURES_DIR, "models": MODELS_DIR,
+            "processed": DATA_ROOT / "data" / "processed"}
+
+# 127.0.0.1, not "localhost": macOS resolves localhost to IPv6 ::1 first, but
+# Docker publishes the broker on IPv4 only and kafka-python's producer then
+# stalls on metadata.
+KAFKA_BOOTSTRAP = os.environ.get("FDP_KAFKA_BOOTSTRAP", "127.0.0.1:9094")
+KAFKA_API_VERSION = (2, 5, 0)   # skip broker version negotiation
+
+TASKS = {
+    "departure": {"label": "Departure delay", "target": "DepDelay"},
+    "arrival":   {"label": "Arrival delay",   "target": "ArrDelay"},
 }
+ACTUAL_LATE = "Minutes late (early = 0)"
 
-CONGESTION_BY_HOUR = {
-    0: 2,  1: 1,  2: 1,  3: 1,  4: 2,  5: 5,
-    6: 12, 7: 15, 8: 14, 9: 13, 10: 13, 11: 14,
-    12: 15, 13: 15, 14: 15, 15: 16, 16: 16, 17: 17,
-    18: 16, 19: 14, 20: 12, 21: 10, 22: 7,  23: 4,
+
+def scored_actual(task: str, values: pd.Series) -> pd.Series:
+    """The actual delay as the models are scored: departures early = 0 (see src/models/targets.py)."""
+    return values.clip(lower=0) if clips_early(task) else values
+CONDITIONS = {
+    "full":        "Full (weather + same-day airport + storms + holidays)",
+    "bts_weather": "BTS + weather",
 }
-
-AIRLINES = {
-    "AA — American Airlines":  "AA",
-    "DL — Delta Air Lines":    "DL",
-    "UA — United Airlines":    "UA",
-    "WN — Southwest Airlines": "WN",
-    "B6 — JetBlue":            "B6",
-    "AS — Alaska Airlines":    "AS",
-    "NK — Spirit Airlines":    "NK",
-    "F9 — Frontier Airlines":  "F9",
+AIRLINE_NAMES = {
+    "AA": "American", "AS": "Alaska", "B6": "JetBlue", "DL": "Delta",
+    "F9": "Frontier", "MQ": "Envoy", "NK": "Spirit", "OH": "PSA",
+    "OO": "SkyWest", "UA": "United", "WN": "Southwest", "YX": "Republic",
 }
+ALL = "All"
 
-# Both producer and consumer use kafka:9092 — resolves via /etc/hosts to 127.0.0.1
-# This matches what Kafka advertises internally so there's no reconnect confusion.
-_KAFKA_BOOTSTRAP = "kafka:9092"
-_KAFKA_API_VER   = (2, 5, 0)   # skip broker version negotiation
+st.set_page_config(page_title="Flight Delay Predictor", page_icon="✈️", layout="wide")
 
 
 # ---------------------------------------------------------------------------
-# Spark + model loading (Tab 1)
+# Test data
 # ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner="Loading hurdle model…")
-def load_models():
-    try:
-        from pyspark.ml import PipelineModel
-        from pyspark.sql import SparkSession
-
-        spark = (
-            SparkSession.builder
-            .appName("StreamlitInference")
-            .master("local[2]")
-            .config("spark.driver.memory", "2g")
-            .config("spark.sql.shuffle.partitions", "4")
-            .config("spark.ui.enabled", "false")
-            .config("spark.driver.bindAddress", "127.0.0.1")
-            .config("spark.driver.host", "127.0.0.1")
-            .getOrCreate()
-        )
-        spark.sparkContext.setLogLevel("ERROR")
-
-        clf_path = PATHS["models"] / "hurdle_departure_bts_weather_classifier"
-        reg_path = PATHS["models"] / "hurdle_departure_bts_weather_regressor"
-        if not clf_path.exists():
-            clf_path = PATHS["models"] / "hurdle_departure_full_classifier"
-            reg_path = PATHS["models"] / "hurdle_departure_full_regressor"
-        if not clf_path.exists():
-            clf_path = PATHS["models"] / "hurdle_departure_classifier"
-            reg_path = PATHS["models"] / "hurdle_departure_regressor"
-
-        if not clf_path.exists() or not reg_path.exists():
-            return None, None, None
-
-        return spark, PipelineModel.load(str(clf_path)), PipelineModel.load(str(reg_path))
-
-    except Exception:
-        import logging as _l
-        _l.getLogger(__name__).exception("Failed to load models")
-        st.error("Failed to load models — check logs/pipeline.log for details.")
-        return None, None, None
+@st.cache_data(show_spinner="Loading test flights…")
+def load_test_set(task: str, condition: str) -> pd.DataFrame:
+    path = FEATURES_DIR / f"{task}_{condition}"
+    df = pd.read_parquet(path, filters=[("data_split", "=", "test")])
+    df = df.drop(columns=["data_split"])
+    df["FlightDate"] = pd.to_datetime(df["FlightDate"]).dt.date
+    df["sched_utc"] = pd.to_datetime(df["scheduled_departure_utc"])
+    df["local_hour"] = df["scheduled_departure_hour"].astype(int)
+    return df.sort_values(["sched_utc", "flight_key"]).reset_index(drop=True)
 
 
-def _build_input_row(spark, origin, dest, airline, flight_date, dep_time,
-                     elapsed_time, congestion, prior_delay, weather):
-    rad = np.pi / 180.0
-    rwy = AIRPORT_RUNWAYS.get(origin, 180.0)
-    wd  = (weather["wind_dir"] - rwy) * rad
-    data = [{
-        "Origin":                   origin,
-        "Dest":                     dest,
-        "Reporting_Airline":        airline,
-        "scheduled_month":          flight_date.month,
-        "scheduled_day_of_week":    flight_date.isoweekday() % 7 + 1,
-        "scheduled_departure_hour": float(dep_time.hour),
-        "CRSElapsedTime":           float(elapsed_time),
-        "origin_congestion_2h":     float(congestion),
-        "prior_leg_delay":          float(prior_delay),
-        "w_temp":                   weather["temp"],
-        "w_dew":                    weather["dew"],
-        "w_wspeed":                 weather["wind_speed"],
-        "w_slp":                    weather["slp"],
-        "weather_crosswind":        abs(weather["wind_speed"] * np.sin(wd)),
-        "weather_headwind":         weather["wind_speed"] * np.cos(wd),
-        "weather_icing_risk":       1.0 if (weather["temp"] <= 0.0 and
-                                            (weather["temp"] - weather["dew"]) <= 2.0) else 0.0,
-        "weather_ifr_conditions":   1.0 if weather["visibility"] < 4800.0 else 0.0,
-        "weather_available":        1,
-        "weather_age_minutes":      30.0,
-    }]
-    return spark.createDataFrame(pd.DataFrame(data))
+@st.cache_data
+def worst_days(task: str, condition: str, n: int = 3) -> pd.DataFrame:
+    df = load_test_set(task, condition)
+    target = TASKS[task]["target"]
+    actual = scored_actual(task, df[target]).rename(target)
+    return (actual.groupby(df["FlightDate"]).mean().sort_values(ascending=False)
+            .head(n).round(1).reset_index())
 
 
-def _predict_local(spark, clf_model, reg_model, input_df):
-    from pyspark.sql import types as T
-    from pyspark.sql.functions import udf
-    get_p1 = udf(lambda v: float(v[1]), T.DoubleType())
-    p  = float(clf_model.transform(input_df).select(get_p1("probability")).first()[0])
-    lp = float(reg_model.transform(input_df).select("prediction").first()[0])
-    return p, p * float(np.expm1(max(lp, 0.0)))
+def _airline_label(code: str) -> str:
+    return f"{code} — {AIRLINE_NAMES[code]}" if code in AIRLINE_NAMES else code
 
 
 # ---------------------------------------------------------------------------
-# Kafka helpers
+# Local Spark scoring (Tab 1)
 # ---------------------------------------------------------------------------
-def _kafka_available() -> bool:
-    """Quick check: can we connect to Kafka?"""
-    try:
-        from kafka import KafkaProducer
-        p = KafkaProducer(
-            bootstrap_servers=_KAFKA_BOOTSTRAP,
-            api_version=_KAFKA_API_VER,
-        )
-        p.close()
-        return True
-    except Exception:
-        return False
-
-
-def _publish_flight_event(flight_key: int, origin: str, dest: str, airline: str,
-                          flight_date: date, dep_time: dtime, elapsed_time: float,
-                          congestion: float, prior_delay: float, weather: dict) -> bool:
-    """Publish one flight event to the flight-events Kafka topic."""
-    try:
-        from kafka import KafkaProducer
-        rad = np.pi / 180.0
-        rwy = AIRPORT_RUNWAYS.get(origin, 180.0)
-        wd  = (weather["wind_dir"] - rwy) * rad
-
-        msg = {
-            "flight_key":               flight_key,
-            "FlightDate":               flight_date.strftime("%Y-%m-%d"),
-            "Reporting_Airline":        airline,
-            "Origin":                   origin,
-            "Dest":                     dest,
-            "CRSDepTime":               dep_time.hour * 100 + dep_time.minute,
-            "CRSElapsedTime":           float(elapsed_time),
-            "scheduled_departure_utc":  f"{flight_date}T{dep_time.strftime('%H:%M:%S')}",
-            "origin_congestion_2h":     int(congestion),
-            "prior_leg_delay":          float(prior_delay),
-            "scheduled_month":          flight_date.month,
-            "scheduled_day_of_week":    flight_date.isoweekday() % 7 + 1,
-            "scheduled_departure_hour": float(dep_time.hour),
-        }
-
-        producer = KafkaProducer(
-            bootstrap_servers=_KAFKA_BOOTSTRAP,
-            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-            key_serializer=lambda k: str(k).encode("utf-8"),
-            api_version=_KAFKA_API_VER,
-        )
-        producer.send(KAFKA_FLIGHT_TOPIC, key=flight_key, value=msg)
-        producer.flush()
-        producer.close()
-        return True
-    except Exception as e:
-        st.error(f"Failed to publish to Kafka: {e}")
-        return False
-
-
-def _create_result_consumer():
-    """
-    Create a Kafka consumer seeked to the current end of delay-predictions.
-    Must be called BEFORE publishing the flight event to avoid missing the response.
-    Returns the consumer, or None on failure.
-    """
-    try:
-        from kafka import KafkaConsumer, TopicPartition
-        consumer = KafkaConsumer(
-            bootstrap_servers=_KAFKA_BOOTSTRAP,
-            value_deserializer=lambda b: json.loads(b.decode("utf-8")),
-            enable_auto_commit=False,
-            group_id=None,
-            consumer_timeout_ms=500,
-            api_version=_KAFKA_API_VER,
-        )
-
-        # poll() triggers metadata fetch — partitions_for_topic returns None
-        # without it because kafka-python fetches metadata lazily.
-        consumer.poll(timeout_ms=3000)
-
-        partitions = consumer.partitions_for_topic(KAFKA_SCORES_TOPIC)
-        if not partitions:
-            consumer.close()
-            return None
-
-        tps = [TopicPartition(KAFKA_SCORES_TOPIC, p) for p in partitions]
-        consumer.assign(tps)
-        consumer.seek_to_end(*tps)   # seek_to_end works; end_offsets has a bug in 2.0.5
-        return consumer
-    except Exception:
-        return None
-
-
-def _wait_for_result(consumer, flight_key: int, timeout_secs: int = 60) -> dict | None:
-    """
-    Poll *consumer* (already seeked to end) for a message matching *flight_key*.
-    Returns the parsed message dict, or None on timeout.
-    """
-    deadline = time.monotonic() + timeout_secs
-    try:
-        while time.monotonic() < deadline:
-            for msg in consumer:
-                v = msg.value
-                if v.get("flight_key") == flight_key:
-                    return v
-        return None
-    except Exception:
-        return None
-    finally:
-        consumer.close()
-
-
-# ---------------------------------------------------------------------------
-# Shared flight-details form (used in both tabs)
-# ---------------------------------------------------------------------------
-def _render_flight_form(key_prefix: str):
-    """Render flight + weather inputs. Returns all values."""
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        origin = st.selectbox("Origin Airport", TOP_10_AIRPORTS, key=f"{key_prefix}_origin")
-    with c2:
-        dest = st.selectbox("Destination Airport",
-                            [a for a in TOP_10_AIRPORTS if a != origin],
-                            index=1, key=f"{key_prefix}_dest")
-    with c3:
-        airline_label = st.selectbox("Airline", list(AIRLINES.keys()), key=f"{key_prefix}_airline")
-        airline = AIRLINES[airline_label]
-
-    c4, c5 = st.columns(2)
-    with c4:
-        flight_date = st.date_input("Departure Date", value=date.today(),
-                                    min_value=date(2024, 1, 1), max_value=date(2026, 12, 31),
-                                    key=f"{key_prefix}_date")
-    with c5:
-        dep_time = st.time_input("Scheduled Departure Time", value=dtime(8, 0),
-                                 step=900, key=f"{key_prefix}_time")
-
-    c6, c7 = st.columns(2)
-    with c6:
-        elapsed_time = st.number_input("Flight Duration (min)", 60, 600, 180,
-                                       step=5, key=f"{key_prefix}_dur")
-    with c7:
-        prev_delayed = st.checkbox("Previous aircraft leg was delayed",
-                                   key=f"{key_prefix}_prev")
-        prior_delay  = st.slider("Prior leg delay (min)", 0, 180, 30,
-                                 disabled=not prev_delayed, key=f"{key_prefix}_pdelay")
-        if not prev_delayed:
-            prior_delay = 0.0
-
-    congestion = CONGESTION_BY_HOUR.get(dep_time.hour, 10)
-    st.caption(f"ℹ️ Estimated congestion at {dep_time.strftime('%H:%M')}: "
-               f"~{congestion} flights in past 2h")
-
-    st.subheader("🌤️ Weather at Origin")
-    weather_label = st.radio("Conditions", list(WEATHER_PRESETS.keys()),
-                             horizontal=True, key=f"{key_prefix}_weather")
-    weather = WEATHER_PRESETS[weather_label]
-
-    with st.expander("Sensor values"):
-        w1, w2, w3 = st.columns(3)
-        w1.metric("Temperature", f"{weather['temp']}°C")
-        w1.metric("Dew Point",   f"{weather['dew']}°C")
-        w2.metric("Wind Speed",  f"{weather['wind_speed']} m/s")
-        w2.metric("Visibility",  f"{weather['visibility']:.0f} m")
-        w3.metric("Pressure",    f"{weather['slp']} hPa")
-
-    return origin, dest, airline, flight_date, dep_time, elapsed_time, congestion, prior_delay, weather
-
-
-def _render_result(p: float, expected: float, source_label: str = ""):
-    """Display prediction result metrics and assessment."""
-    if source_label:
-        st.caption(f"Source: {source_label}")
-
-    r1, r2 = st.columns(2)
-    r1.metric("P(Departure Delayed)", f"{p:.1%}",
-              delta="High risk" if p > 0.5 else "Low risk",
-              delta_color="inverse")
-    r2.metric("Expected Delay", f"{expected:.1f} min",
-              delta="Significant" if expected > 15 else "Minor",
-              delta_color="inverse")
-
-    if expected < 5:
-        st.success("✅ Flight is likely on time.")
-    elif expected < 15:
-        st.info("⏱ Minor delay possible.")
-    elif expected < 45:
-        st.warning("⚠️ Moderate delay expected.")
-    else:
-        st.error("🚨 Significant delay likely.")
-
-    with st.expander("Model details"):
-        cond = expected / p if p > 1e-6 else 0.0
-        st.write(f"**P(delay > 0):** `{p:.4f}`")
-        st.write(f"**E[delay | delay > 0]:** `{cond:.1f} min`")
-        st.write(f"**Combined E[delay]:** `{expected:.1f} min`")
-        st.caption("R² ≈ 0.02 — delay driven largely by unobservable factors.")
-
-
-# ---------------------------------------------------------------------------
-# Tab 1 — Instant local prediction
-# ---------------------------------------------------------------------------
-def render_predictor_tab(spark, clf_model, reg_model):
-    st.subheader("🛫 Flight Details")
-    origin, dest, airline, flight_date, dep_time, elapsed_time, congestion, prior_delay, weather = \
-        _render_flight_form("t1")
-
-    st.divider()
-    if st.button("🔮 Predict Delay", type="primary", use_container_width=True, key="t1_btn"):
-        with st.spinner("Running model…"):
-            try:
-                row = _build_input_row(spark, origin, dest, airline, flight_date,
-                                       dep_time, elapsed_time, congestion,
-                                       prior_delay, weather)
-                p, expected = _predict_local(spark, clf_model, reg_model, row)
-                _render_result(p, expected, source_label="Local Spark (instant)")
-            except Exception:
-                import logging as _l
-                _l.getLogger(__name__).exception("Prediction failed")
-                st.error("Prediction failed — check logs/pipeline.log for details.")
-
-
-# ---------------------------------------------------------------------------
-# Tab 2 — Real-time prediction via Kafka
-# ---------------------------------------------------------------------------
-def render_kafka_tab():
-    st.subheader("📡 Real-time Prediction via Kafka")
-    st.caption(
-        "Your flight is published to **`flight-events`** → "
-        "scored by the Spark Structured Streaming pipeline → "
-        "result returned from **`delay-predictions`** (up to 60 s)."
+@st.cache_resource(show_spinner="Starting local Spark…")
+def get_spark():
+    from pyspark.sql import SparkSession
+    spark = (
+        SparkSession.builder
+        .appName("StreamlitInference")
+        .master("local[2]")
+        .config("spark.driver.memory", "2g")
+        .config("spark.sql.shuffle.partitions", "4")
+        # Security: no Spark UI, and bind to loopback only.
+        .config("spark.ui.enabled", "false")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.driver.host", "127.0.0.1")
+        .getOrCreate()
     )
+    spark.sparkContext.setLogLevel("ERROR")
+    return spark
 
-    # Pre-flight check
-    kafka_ok = _kafka_available()
-    if not kafka_ok:
-        st.error(
-            "❌ Cannot connect to Kafka at `localhost:9092`.  \n"
-            "Start the Docker cluster first:\n"
-            "```\ndocker compose up -d\n```"
-        )
+
+def _spark_alive(spark) -> bool:
+    """True if the session's JVM is still reachable and its context not stopped."""
+    try:
+        return not spark.sparkContext._jsc.sc().isStopped()
+    except Exception:
+        return False
+
+
+def ensure_spark():
+    """
+    Return a working local SparkSession, rebuilding it if the JVM has died
+    (e.g. the executor exits after the laptop sleeps and misses heartbeats).
+    The cached models hold references into the old JVM, so they are dropped too.
+    """
+    spark = get_spark()
+    if _spark_alive(spark):
+        return spark
+    from pyspark import SparkContext
+    from pyspark.sql import SparkSession
+    try:
+        spark.stop()
+    except Exception:
+        pass
+    # Forget the dead gateway so getOrCreate launches a fresh JVM
+    SparkContext._active_spark_context = None
+    SparkContext._gateway = None
+    SparkContext._jvm = None
+    SparkSession._instantiatedSession = None
+    SparkSession._activeSession = None
+    get_spark.clear()
+    load_hurdle.clear()
+    return get_spark()
+
+
+@st.cache_resource(show_spinner="Loading hurdle model…")
+def load_hurdle(task: str, condition: str):
+    """(classifier, regressor, 15-min classifier or None), or None if missing."""
+    from pyspark.ml import PipelineModel
+    base = MODELS_DIR / f"hurdle_{task}_{condition}"
+    clf_dir, reg_dir, d15_dir = (Path(f"{base}_{s}") for s in ("classifier", "regressor", "del15"))
+    if not clf_dir.exists() or not reg_dir.exists():
+        return None
+    get_spark()
+    d15 = PipelineModel.load(str(d15_dir)) if d15_dir.exists() else None
+    return PipelineModel.load(str(clf_dir)), PipelineModel.load(str(reg_dir)), d15
+
+
+def score_flights(task: str, condition: str, flight_keys: list) -> pd.DataFrame:
+    """Score test flights by key with the hurdle model, exactly as in training."""
+    from pyspark.ml.functions import vector_to_array
+    from pyspark.sql import functions as F
+
+    spark = ensure_spark()
+    clf, reg, d15 = load_hurdle(task, condition)
+    rows = (spark.read.parquet(str(FEATURES_DIR / f"{task}_{condition}"))
+            .filter(F.col("data_split") == "test")
+            .filter(F.col("flight_key").isin([int(k) for k in flight_keys]))
+            .cache())
+    p = clf.transform(rows).select(
+        "flight_key", vector_to_array("probability")[1].alias("p_delayed"))
+    length = reg.transform(rows).select(
+        "flight_key", F.expm1(F.greatest("prediction", F.lit(0.0))).alias("delay_if_delayed"))
+    out = p.join(length, "flight_key")
+    if d15 is not None:
+        out = out.join(d15.transform(rows).select(
+            "flight_key", vector_to_array("probability")[1].alias("p_late15")), "flight_key")
+    out = out.toPandas()
+    rows.unpersist()
+    out["expected_delay"] = out["p_delayed"] * out["delay_if_delayed"]
+    if "p_late15" not in out:
+        out["p_late15"] = float("nan")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Shared widgets
+# ---------------------------------------------------------------------------
+def _flight_filters(df: pd.DataFrame, key: str, with_route: bool = True) -> pd.DataFrame:
+    """Date / origin / destination / airline / hour filters built from the test data."""
+    dmin, dmax = df["FlightDate"].min(), df["FlightDate"].max()
+    c1, c2, c3, c4 = st.columns([1.2, 1, 1, 1.4])
+    with c1:
+        day = st.date_input("Flight date (test period)", value=date(2025, 11, 26),
+                            min_value=dmin, max_value=dmax, key=f"{key}_date",
+                            help=f"The test split covers {dmin:%d %b} – {dmax:%d %b %Y}.")
+    sel = df[df["FlightDate"] == day]
+    if not with_route:
+        return sel
+    with c2:
+        origins = [ALL] + sorted(sel["Origin"].unique())
+        origin = st.selectbox("Origin", origins, key=f"{key}_origin")
+    if origin != ALL:
+        sel = sel[sel["Origin"] == origin]
+    with c3:
+        dests = [ALL] + sorted(sel["Dest"].unique())
+        dest = st.selectbox("Destination", dests, key=f"{key}_dest")
+    if dest != ALL:
+        sel = sel[sel["Dest"] == dest]
+    with c4:
+        airlines = [ALL] + sorted(sel["Reporting_Airline"].unique())
+        airline = st.selectbox("Airline", airlines, key=f"{key}_airline",
+                               format_func=lambda c: c if c == ALL else _airline_label(c))
+    if airline != ALL:
+        sel = sel[sel["Reporting_Airline"] == airline]
+    hours = st.slider("Scheduled departure, local hour", 0, 23, (0, 23), key=f"{key}_hours")
+    return sel[sel["local_hour"].between(*hours)]
+
+
+def _flight_table(df: pd.DataFrame, task: str, scores: pd.DataFrame | None = None) -> pd.DataFrame:
+    """
+    One row per flight. Hidden helper columns (prefixed "_") hold the scored
+    actual and the 15-min outcome for metrics; they are dropped before display.
+    """
+    raw = TASKS[task]["target"]
+    view = pd.DataFrame({
+        "flight_key": df["flight_key"].values,
+        "Sched (UTC)": df["sched_utc"].dt.strftime("%H:%M").values,
+        "Local hour": df["local_hour"].values,
+        "Route": (df["Origin"] + " → " + df["Dest"]).values,
+        "Airline": df["Reporting_Airline"].values,
+        "Prior leg delay": df["prior_leg_delay"].round(0).values,
+        f"Actual {raw} (min)": df[raw].round(0).values,
+    })
+    view["_actual"] = scored_actual(task, df[raw]).values
+    if clips_early(task):
+        view[ACTUAL_LATE] = view["_actual"].round(0)
+    view["_late15"] = (df[raw] >= 15).values
+    view["Late 15+ (actual)"] = np.where(view["_late15"], "yes", "no")
+    if scores is not None:
+        view = view.merge(scores[["flight_key", "p_delayed", "p_late15", "expected_delay"]],
+                          on="flight_key", how="left")
+        view = view.rename(columns={"p_delayed": "P(delayed)", "p_late15": "P(15+ late)",
+                                    "expected_delay": "Predicted (min)"})
+        view["P(delayed)"] = view["P(delayed)"].round(3)
+        view["P(15+ late)"] = view["P(15+ late)"].round(3)
+        view["Predicted (min)"] = view["Predicted (min)"].round(1)
+    return view
+
+
+def _score_metrics(table: pd.DataFrame, task: str) -> None:
+    """MAE vs the "always on time" baseline, and the 15-min call vs its baseline."""
+    scored = table.dropna(subset=["Predicted (min)"])
+    if scored.empty:
+        return
+    mae = (scored["Predicted (min)"] - scored["_actual"]).abs().mean()
+    zero_mae = scored["_actual"].abs().mean()
+    s1, s2, s3 = st.columns(3)
+    s1.metric("MAE on these flights", f"{mae:.1f} min",
+              delta=f"{mae - zero_mae:+.1f} vs always on time", delta_color="inverse",
+              help=f"Error against {'minutes late (early = 0)' if clips_early(task) else 'the actual delay'}.")
+    s2.metric("Always-on-time MAE", f"{zero_mae:.1f} min",
+              help="Baseline: predict 0 minutes for every flight.")
+    s3.metric("Mean predicted vs actual", f"{scored['Predicted (min)'].mean():.1f} min",
+              delta=f"actual {scored['_actual'].mean():.1f} min", delta_color="off")
+    has15 = scored["P(15+ late)"].notna()
+    if has15.any():
+        s = scored[has15]
+        t1, t2, _ = st.columns(3)
+        t1.metric("Mean P(15+ late)", f"{s['P(15+ late)'].mean():.1%}",
+                  delta=f"actual {s['_late15'].mean():.0%}", delta_color="off")
+        t2.metric("Mean P(delayed > 0)", f"{s['P(delayed)'].mean():.1%}")
+
+
+def _display(table: pd.DataFrame) -> pd.DataFrame:
+    return table.drop(columns=[c for c in table.columns if c.startswith("_") or c == "flight_key"])
+
+
+def _assessment(expected: float) -> None:
+    if expected < 5:
+        st.success("Likely on time (expected delay under 5 min).")
+    elif expected < 15:
+        st.info("Minor delay possible (5–15 min).")
+    elif expected < 45:
+        st.warning("Moderate delay expected (15–45 min).")
+    else:
+        st.error("Significant delay likely (45+ min).")
+
+
+def _fmt(v) -> str:
+    """Round numbers to 1 dp; show missing values (imputed by the model) as 'missing'."""
+    if isinstance(v, str):
+        return v
+    if v is None or pd.isna(v):
+        return "missing (imputed)"
+    return f"{float(v):.1f}"
+
+
+def _feature_details(row: pd.Series, condition: str) -> None:
+    """Show the actual model inputs of one test flight."""
+    st.markdown("**Model inputs for this flight** (as known at T−2h)")
+    sched = {
+        "Route": f"{row['Origin']} → {row['Dest']}",
+        "Airline": _airline_label(row["Reporting_Airline"]),
+        "Scheduled (UTC)": row["sched_utc"].strftime("%Y-%m-%d %H:%M"),
+        "Local hour": int(row["local_hour"]),
+        "Duration (min)": int(row["CRSElapsedTime"]) if pd.notna(row["CRSElapsedTime"]) else "n/a",
+        "Departures in past 2h": int(row["origin_congestion_2h"]),
+        "Prior leg delay (min)": round(float(row["prior_leg_delay"]), 1),
+    }
+    wx = {
+        "Temperature (°C)": row.get("w_temp"),
+        "Dew point (°C)": row.get("w_dew"),
+        "Wind speed (m/s)": row.get("w_wspeed"),
+        "Pressure (hPa)": row.get("w_slp"),
+        "Crosswind (m/s)": row.get("weather_crosswind"),
+        "Headwind (m/s)": row.get("weather_headwind"),
+        "IFR conditions": "yes" if row.get("weather_ifr_conditions") == 1 else "no",
+        "Icing risk": "yes" if row.get("weather_icing_risk") == 1 else "no",
+        "Observation age (min)": row.get("weather_age_minutes"),
+    }
+    wx = {k: _fmt(v) for k, v in wx.items()}
+    c1, c2, c3 = st.columns(3)
+    c1.dataframe(pd.Series(sched, name="Schedule").astype(str))
+    c2.dataframe(pd.Series(wx, name="Weather at origin").astype(str))
+    if condition == "full":
+        ctx = {c.replace("airport_", "").replace("_", " "): round(float(row[c]), 2)
+               for c in DELAY_AGG_FEATURE_COLS}
+        ctx["storm events 6h"] = int(row["storm_events_6h"])
+        ctx["storm events 24h"] = int(row["storm_events_24h"])
+        ctx["holiday"] = "yes" if row["is_holiday"] == 1 else "no"
+        ctx["holiday ±1 day"] = "yes" if row["is_holiday_adjacent"] == 1 else "no"
+        c3.dataframe(pd.Series(ctx, name="Same-day airport & context").astype(str))
+    else:
+        c3.caption("The BTS + weather model does not use same-day airport, storm or holiday inputs.")
+
+
+# ---------------------------------------------------------------------------
+# Tab 1 — Test flights
+# ---------------------------------------------------------------------------
+def render_test_flights_tab(task: str, condition: str) -> None:
+    target = TASKS[task]["target"]
+    df = load_test_set(task, condition)
+
+    hard = worst_days(task, condition)
+    st.caption(("Most minutes late on average" if clips_early(task) else "Highest average delay")
+               + " in the test period: " + ", ".join(
+        f"{d:%a %d %b} ({v:.0f} min)" for d, v in zip(hard["FlightDate"], hard[target])))
+
+    sel = _flight_filters(df, "t1")
+    if sel.empty:
+        st.info("No test flights match these filters.")
         return
 
-    # Check if streaming pipeline looks like it's running
-    st.success("✅ Kafka is reachable at `localhost:9092`")
-    st.info(
-        "Make sure the scoring pipeline is running in another terminal:  \n"
-        "```\nexport JAVA_HOME=$(/usr/libexec/java_home -v 17)\n"
-        "export KAFKA_BOOTSTRAP_SERVERS=localhost:9094\n"
-        "python main.py --steps stream --kafka\n```"
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Matching flights", f"{len(sel):,}")
+    if clips_early(task):
+        m2.metric("Actual mean minutes late", f"{scored_actual(task, sel[target]).mean():.1f} min",
+                  help="Early departures count as 0.")
+    else:
+        m2.metric(f"Actual mean {target}", f"{sel[target].mean():.1f} min")
+    m3.metric("Late (> 0 min)", f"{(sel[target] > 0).mean():.0%}")
+    m4.metric("Late 15+ min", f"{(sel[target] >= 15).mean():.0%}")
+
+    max_score = 500
+    scores_key = (task, condition, tuple(sel["flight_key"].head(max_score)))
+    if load_hurdle(task, condition) is None:
+        st.warning(f"Hurdle model `{task}_{condition}` not found under {MODELS_DIR}. "
+                   "Run `--steps hurdle` first.")
+        scores = None
+    else:
+        label = (f"Score these {min(len(sel), max_score):,} flights" +
+                 (f" (first {max_score})" if len(sel) > max_score else ""))
+        if st.button(label, type="primary", key="t1_score"):
+            with st.spinner("Scoring with the hurdle model…"):
+                try:
+                    st.session_state["t1_scores"] = (scores_key, score_flights(
+                        task, condition, list(sel["flight_key"].head(max_score))))
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("Scoring failed")
+                    st.error("Scoring failed. Check the terminal running Streamlit for details.")
+        cached = st.session_state.get("t1_scores")
+        scores = cached[1] if cached and cached[0] == scores_key else None
+
+    table = _flight_table(sel.head(max_score), task, scores)
+    if scores is not None:
+        _score_metrics(table, task)
+
+    st.caption("Select a row to see its model inputs."
+               + (" Departures are scored on minutes late: leaving early counts as 0."
+                  if clips_early(task) else ""))
+    event = st.dataframe(_display(table), hide_index=True, on_select="rerun",
+                         selection_mode="single-row", key="t1_table", height=320)
+    picked = event.selection.rows if event and event.selection else []
+    if not picked:
+        return
+    row_key = table.iloc[picked[0]]["flight_key"]
+    row = sel[sel["flight_key"] == row_key].iloc[0]
+
+    st.divider()
+    actual = float(row[target])
+    scored = float(scored_actual(task, pd.Series([actual])).iloc[0])
+    c1, c2, c3, c4 = st.columns(4)
+    if clips_early(task):
+        c1.metric("Minutes late", f"{scored:.0f} min",
+                  delta=f"{target} {actual:+.0f} min", delta_color="off")
+    else:
+        c1.metric(f"Actual {target}", f"{actual:.0f} min")
+    if scores is not None and row_key in set(scores["flight_key"]):
+        s = scores[scores["flight_key"] == row_key].iloc[0]
+        c2.metric("P(delayed > 0)", f"{s['p_delayed']:.1%}")
+        if pd.notna(s["p_late15"]):
+            c3.metric("P(15+ min late)", f"{s['p_late15']:.1%}",
+                      delta="late 15+: yes" if actual >= 15 else "late 15+: no", delta_color="off")
+        c4.metric("Predicted", f"{s['expected_delay']:.1f} min",
+                  delta=f"{s['expected_delay'] - scored:+.1f} min vs actual", delta_color="off")
+        _assessment(float(s["expected_delay"]))
+    else:
+        c2.caption("Score the flights above to see the prediction.")
+    _feature_details(row, condition)
+
+
+# ---------------------------------------------------------------------------
+# Tab 2 — Live stream
+# ---------------------------------------------------------------------------
+def _scores_consumer():
+    """Consumer assigned to every partition of the scores topic, positioned at the end."""
+    from kafka import KafkaConsumer, TopicPartition
+    c = KafkaConsumer(
+        bootstrap_servers=KAFKA_BOOTSTRAP, api_version=KAFKA_API_VERSION,
+        group_id=None, enable_auto_commit=False,
+        value_deserializer=lambda b: json.loads(b.decode("utf-8")),
     )
+    c.topics()   # forces a metadata fetch so partitions_for_topic is populated
+    parts = c.partitions_for_topic(KAFKA_SCORES_TOPIC)
+    if not parts:
+        c.close()
+        raise RuntimeError(f"Topic '{KAFKA_SCORES_TOPIC}' not found. Start the stream job first.")
+    tps = [TopicPartition(KAFKA_SCORES_TOPIC, p) for p in sorted(parts)]
+    c.assign(tps)
+    c.seek_to_end(*tps)
+    for tp in tps:
+        c.position(tp)   # resolve the end offset now, before anything is published
+    return c
 
-    st.divider()
-    st.subheader("🛫 Flight Details")
-    origin, dest, airline, flight_date, dep_time, elapsed_time, congestion, prior_delay, weather = \
-        _render_flight_form("t2")
 
-    st.divider()
-    if st.button("🚀 Predict via Kafka", type="primary", use_container_width=True, key="t2_btn"):
+def _status_badge(ok: bool | None, text: str) -> str:
+    icon = {True: "🟢", False: "🔴", None: "🟡"}[ok]
+    return f"{icon} {text}"
 
-        # Generate a unique flight_key for this request
-        flight_key = abs(hash(f"{origin}{dest}{airline}{flight_date}{dep_time}{time.time()}")) % (2**31)
 
-        with st.status("Sending flight to Kafka pipeline…", expanded=True) as status:
+@st.fragment(run_every=5)
+def _infra_panel() -> None:
+    st.markdown("#### 1 · Infrastructure")
+    if not sc.docker_ok():
+        st.error("Docker is not running. Start Docker Desktop, then refresh.")
+        return
+    workers = sc.alive_workers()
+    k_status, k_health = sc.container_state(sc.KAFKA_CONTAINER)
+    kafka_ok = k_status == "running" and k_health in ("healthy", "")
+    stream = sc.stream_status()
 
-            # Step 1: create consumer and seek to end BEFORE publishing
-            # (avoids race condition where response arrives before consumer starts)
-            st.write("🔌 Connecting to Kafka consumer…")
-            consumer = _create_result_consumer()
-            if consumer is None:
-                status.update(label="Failed to connect to Kafka", state="error")
-                st.error("Could not connect to `delay-predictions` topic. Is Kafka running?")
-                return
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown(_status_badge(workers > 0 if workers >= 0 else False,
+                                  f"Spark cluster: {workers} worker(s) alive" if workers >= 0
+                                  else "Spark cluster: not running"))
+        if workers <= 0 and st.button("Start cluster", key="btn_cluster"):
+            with st.spinner("Starting Spark master and workers…"):
+                ok, msg = sc.start_cluster()
+            (st.success if ok else st.error)(msg)
+    with c2:
+        st.markdown(_status_badge(kafka_ok if k_status != "absent" else False,
+                                  f"Kafka: {k_status}" + (f" ({k_health})" if k_health else "")))
+        if k_status != "running" and st.button("Start Kafka", key="btn_kafka"):
+            with st.spinner("Starting Kafka…"):
+                ok, msg = sc.start_kafka()
+            (st.success if ok else st.error)(msg)
+    with c3:
+        state_ok = {"running": True, "starting": None}.get(stream.state, False)
+        label = f"Stream job: {stream.state}"
+        if stream.state in ("running", "starting"):
+            label += f" · {stream.batches} batch(es) scored"
+        st.markdown(_status_badge(state_ok, label))
+        if stream.state in ("running", "starting"):
+            if st.button("Stop stream", key="btn_stop"):
+                with st.spinner("Stopping the stream job…"):
+                    ok, msg = sc.stop_stream()
+                (st.success if ok else st.error)(msg)
+                st.session_state.pop("replay", None)
+        else:
+            ready = workers > 0 and kafka_ok
+            if st.button("Start stream", key="btn_stream", disabled=not ready,
+                         help=None if ready else "Start the cluster and Kafka first."):
+                run_id = time.strftime("%Y%m%d_%H%M%S")
+                with st.spinner("Submitting the streaming job…"):
+                    ok, msg = sc.start_stream(run_id)
+                (st.success if ok else st.error)(msg)
+                st.session_state["stream_run_id"] = run_id
+                st.session_state.pop("replay", None)
+    if stream.detail or stream.last_line:
+        st.caption(f"{stream.detail} Last log: {stream.last_line}")
+    with st.expander("Stream job log (last 60 lines)"):
+        st.code(sc.stream_logs(60) or "No log yet.", language="text")
+    ready = stream.state == "running" and kafka_ok
+    if ready != st.session_state.get("stream_ready", False):
+        # The replay panel lives outside this fragment: rerun the whole app
+        # so its button picks up the new state.
+        st.session_state["stream_ready"] = ready
+        st.rerun()
 
-            # Step 2: publish the flight event
-            st.write(f"→ Publishing to `{KAFKA_FLIGHT_TOPIC}` (key: `{flight_key}`)")
-            ok = _publish_flight_event(
-                flight_key, origin, dest, airline, flight_date, dep_time,
-                elapsed_time, congestion, prior_delay, weather,
+
+def _replay_panel() -> None:
+    st.markdown("#### 2 · Replay a test day into Kafka")
+    df = load_test_set("departure", STREAMING_MODEL_CONDITION)
+    st.caption(
+        f"The stream scores each flight's departure and arrival delay with the "
+        f"`{STREAMING_MODEL_CONDITION}` hurdle models. "
+        "Each flight is sent at its prediction time (T−2h), after the airport events "
+        "(departures, arrivals, flights waiting) its same-day features depend on, "
+        "the same messages as `main.py --steps produce`."
+    )
+    day_df = _flight_filters(df, "t2", with_route=False)
+    c1, c2 = st.columns(2)
+    with c1:
+        limit = st.number_input("Flights to replay (earliest first)", min_value=10,
+                                max_value=max(10, len(day_df)), value=min(300, len(day_df)),
+                                step=50, key="t2_limit",
+                                help=f"{len(day_df):,} test flights on this day.")
+    with c2:
+        rate = st.select_slider("Publish rate (messages/s)", [50, 100, 200, 500, 1000, 0],
+                                value=500, key="t2_rate",
+                                format_func=lambda r: "unthrottled" if r == 0 else str(r))
+
+    ready = st.session_state.get("stream_ready", False)
+    if not ready:
+        st.info("Start the stream job above. Replay unlocks once it reports **running**.")
+    if st.button("▶ Replay to Kafka", type="primary", disabled=not ready, key="t2_go"):
+        from src.streaming.producer import replay_flights
+        flights = day_df.head(int(limit))
+        try:
+            consumer = _scores_consumer()
+        except Exception as exc:
+            st.error(f"Cannot read `{KAFKA_SCORES_TOPIC}`: {exc}")
+            return
+        old = st.session_state.get("replay")
+        if old and old.get("consumer") is not None:
+            old["consumer"].close()
+        bar = st.progress(0.0, text="Publishing…")
+        try:
+            n_f, n_ops = replay_flights(
+                flights, paths=UI_PATHS, bootstrap_servers=KAFKA_BOOTSTRAP,
+                topic=KAFKA_FLIGHT_TOPIC, rate_per_sec=int(rate),
+                progress_cb=lambda s, t: bar.progress(s / max(t, 1), text=f"Published {s:,} / {t:,} messages"),
             )
-            if not ok:
-                consumer.close()
-                status.update(label="Failed to publish", state="error")
-                return
+        except Exception as exc:
+            consumer.close()
+            st.error(f"Publishing failed: {exc}")
+            return
+        st.session_state["replay"] = {
+            "id": uuid.uuid4().hex[:8],
+            "consumer": consumer,
+            "keys": set(int(k) for k in flights["flight_key"]),
+            "actual": flights.set_index("flight_key")["DepDelay"].to_dict(),
+            # Actual arrival delay of the same flights (arrival feature set)
+            "actual_arr": (load_test_set("arrival", STREAMING_MODEL_CONDITION)
+                           .set_index("flight_key")["ArrDelay"]
+                           .reindex(flights["flight_key"]).dropna().to_dict()),
+            "n_flights": n_f, "n_ops": n_ops,
+            "sent_at": time.time(),
+            "scores": {},
+        }
+        st.success(f"Published {n_f:,} flights + {n_ops:,} airport events to `{KAFKA_FLIGHT_TOPIC}`.")
 
-            st.write("✅ Published. Waiting for Spark to score…")
-            st.write("⏳ Streaming pipeline triggers every 5 s — please wait up to 30 s.")
 
-            # Step 3: wait for the scored result
-            result = _wait_for_result(consumer, flight_key, timeout_secs=30)
+@st.fragment(run_every=2)
+def _results_panel() -> None:
+    st.markdown("#### 3 · Live scores from `delay-predictions`")
+    rep = st.session_state.get("replay")
+    if not rep:
+        st.caption("Scores appear here after a replay.")
+        return
+    try:
+        polled = rep["consumer"].poll(timeout_ms=500, max_records=5000)
+    except Exception as exc:
+        st.error(f"Kafka read failed: {exc}")
+        return
+    for records in polled.values():
+        for rec in records:
+            v = rec.value
+            key = v.get("flight_key")
+            if key in rep["keys"]:
+                rep["scores"][key] = v
 
-            if result is None:
-                status.update(label="Timed out — no response from pipeline", state="error")
-                st.warning(
-                    "No result received within 60 s.  \n"
-                    "Check that the streaming pipeline is running:\n"
-                    "```\npython main.py --steps stream --kafka\n```"
-                )
-                return
+    n_scored = len(rep["scores"])
+    elapsed = time.time() - rep["sent_at"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Flights sent", f"{rep['n_flights']:,}")
+    c2.metric("Scored so far", f"{n_scored:,}", delta=f"{n_scored / max(rep['n_flights'], 1):.0%}",
+              delta_color="off")
+    if n_scored == 0:
+        c3.metric("Waiting", f"{elapsed:.0f} s")
+        st.caption("The stream triggers every 5 s; the first batch can take longer while Spark warms up.")
+        return
+    res = pd.DataFrame(rep["scores"].values())
+    for c in ("p_late15", "arr_p_delayed", "arr_expected_delay", "arr_p_late15"):
+        if c not in res:
+            res[c] = np.nan
+    res = res.dropna(subset=["expected_delay"])
+    # Departure: minutes late (early = 0). Arrival: signed delay.
+    res["dep_raw"] = res["flight_key"].map(rep["actual"])
+    res["dep_actual"] = scored_actual("departure", res["dep_raw"])
+    res["arr_raw"] = res["flight_key"].map(rep.get("actual_arr", {}))
+    res["arr_actual"] = scored_actual("arrival", res["arr_raw"])
+    has_arr = res["arr_expected_delay"].notna().any()
+    c3.metric("Departure scored", f"{res['expected_delay'].notna().sum():,}")
+    c4.metric("Arrival scored", f"{res['arr_expected_delay'].notna().sum():,}" if has_arr else "not in stream",
+              help=None if has_arr else "The running stream job has no arrival models. "
+                                        "Stop and start the stream to load them.")
 
-            status.update(label="✅ Score received from Kafka!", state="complete")
+    def _task_metrics(label, pred, actual, raw, p15, note):
+        ok = res[pred].notna() & res[actual].notna()
+        if not ok.any():
+            return
+        r = res[ok]
+        mae = (r[pred] - r[actual]).abs().mean()
+        zero_mae = r[actual].abs().mean()
+        st.markdown(f"**{label}**")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("MAE vs actual", f"{mae:.1f} min",
+                  delta=f"{mae - zero_mae:+.1f} vs always on time", delta_color="inverse", help=note)
+        m2.metric("Always-on-time MAE", f"{zero_mae:.1f} min")
+        if r[p15].notna().any():
+            m3.metric("Mean P(15+ late)", f"{r[p15].mean():.1%}",
+                      delta=f"actual {(r[raw] >= 15).mean():.0%}", delta_color="off")
+        m4.metric("Mean predicted vs actual", f"{r[pred].mean():.1f} min",
+                  delta=f"actual {r[actual].mean():.1f} min", delta_color="off")
 
-        # Step 4: display result
-        p_delayed      = result.get("p_delayed", 0.0)
-        expected_delay = result.get("expected_delay", p_delayed * 47.0)
+    _task_metrics("🛫 Departure delay", "expected_delay", "dep_actual", "dep_raw", "p_late15",
+                  "Early departures count as 0.")
+    if has_arr:
+        _task_metrics("🛬 Arrival delay", "arr_expected_delay", "arr_actual", "arr_raw", "arr_p_late15",
+                      "Signed arrival delay (early arrivals are negative).")
 
-        scored_at = result.get("scored_at", "")
-        st.caption(f"Scored at: `{scored_at}`  |  flight_key: `{flight_key}`")
-        _render_result(p_delayed, expected_delay,
-                       source_label="Spark Structured Streaming via Kafka")
+    cols = {
+        "Sched (UTC)": pd.to_datetime(res["scheduled_departure_utc"]).dt.strftime("%m-%d %H:%M"),
+        "Route": res["Origin"] + " → " + res["Dest"],
+        "Airline": res["Reporting_Airline"],
+        "Dep P(15+ late)": res["p_late15"].round(3),
+        "Dep predicted (min)": res["expected_delay"].round(1),
+        "Dep actual, early = 0": res["dep_actual"].round(0),
+    }
+    if has_arr:
+        cols.update({
+            "Arr P(15+ late)": res["arr_p_late15"].round(3),
+            "Arr predicted (min)": res["arr_expected_delay"].round(1),
+            "Arr actual (min)": res["arr_raw"].round(0),
+        })
+    cols["Scored at"] = res["scored_at"].str.slice(11, 19)
+    view = pd.DataFrame(cols).sort_values("Sched (UTC)", ascending=False)
+    st.dataframe(view, hide_index=True, height=360)
+
+    agg = dict(flights=("flight_key", "size"),
+               dep_predicted=("expected_delay", "mean"), dep_actual=("dep_actual", "mean"),
+               dep_MAE=("dep_err", "mean"), dep_p_late15=("p_late15", "mean"))
+    if has_arr:
+        agg.update(arr_predicted=("arr_expected_delay", "mean"), arr_actual=("arr_raw", "mean"),
+                   arr_MAE=("arr_err", "mean"), arr_p_late15=("arr_p_late15", "mean"))
+    by_origin = (res.assign(dep_err=(res["expected_delay"] - res["dep_actual"]).abs(),
+                            arr_err=(res["arr_expected_delay"] - res["arr_actual"]).abs())
+                 .groupby("Origin").agg(**agg).round(2).reset_index())
+    with st.expander("By origin airport"):
+        st.dataframe(by_origin, hide_index=True)
+
+
+def render_stream_tab() -> None:
+    st.caption(
+        f"Kafka at `{KAFKA_BOOTSTRAP}` · flights → `{KAFKA_FLIGHT_TOPIC}` → "
+        f"Spark Structured Streaming on the Docker cluster → `{KAFKA_SCORES_TOPIC}`."
+    )
+    _infra_panel()
+    st.divider()
+    _replay_panel()
+    st.divider()
+    _results_panel()
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def main():
+def main() -> None:
     st.title("✈️ Flight Delay Predictor")
-    st.caption(
-        "Two-stage hurdle model — DA231o Data Scaling project | "
-        "Trained on 2025 US domestic flights (10 hub airports)"
-    )
+    st.caption("Two-stage hurdle model · trained Jan–Aug 2025 · tested on Nov–Dec 2025 "
+               "flights between 10 US hub airports")
 
-    tab1, tab2 = st.tabs(["🔮 Instant Prediction", "📡 Real-time via Kafka"])
+    with st.sidebar:
+        st.header("Model")
+        task = st.radio("Predict", list(TASKS), format_func=lambda t: TASKS[t]["label"], key="task")
+        condition = st.radio("Feature set", list(CONDITIONS), format_func=CONDITIONS.get,
+                             key="condition")
+        shown = DATA_ROOT.relative_to(_REPO_ROOT) if DATA_ROOT.is_relative_to(_REPO_ROOT) else DATA_ROOT
+        st.caption(f"Data and models: `{shown}`")
+        st.caption(f"Inputs: {len(BTS_FEATURE_COLS)} schedule features + weather"
+                   + (" + same-day airport, storms, holidays" if condition == "full" else ""))
+        st.caption("The live stream scores departure and arrival delay for every flight with the "
+                   f"`{STREAMING_MODEL_CONDITION}` models.")
 
+    tab1, tab2 = st.tabs(["🔎 Test flights", "📡 Live stream"])
     with tab1:
-        spark, clf_model, reg_model = load_models()
-        if spark is None:
-            st.warning("⚠️ Models not found. Run `python main.py --steps hurdle` first.")
-        else:
-            render_predictor_tab(spark, clf_model, reg_model)
-
+        render_test_flights_tab(task, condition)
     with tab2:
-        render_kafka_tab()
+        render_stream_tab()
 
 
 if __name__ == "__main__":

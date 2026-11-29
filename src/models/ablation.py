@@ -5,8 +5,9 @@ Controlled ablation experiment runner.
 
 Trains three regression algorithms (LinearRegression, RandomForest, GBT)
 across three feature conditions (bts_only, bts_weather, full) and two
-prediction targets (departure delay, arrival delay), plus a train-mean
-baseline for each target.
+prediction targets — departure minutes late (early = 0, see
+src/models/targets.py) and signed arrival delay — plus zero, median and
+mean constant baselines for each target.
 
 Each algorithm is tuned chronologically over a parameter grid (see
 LR_PARAM_GRID / RF_PARAM_GRID / GBT_PARAM_GRID in config.settings): every
@@ -43,6 +44,7 @@ from config.settings import (
     WEATHER_FEATURE_COLS,
 )
 from src.models.pipeline import build_pipeline
+from src.models.targets import TARGET_COL, add_target, target_label
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -82,6 +84,7 @@ def _result_row(task, condition, algo, test_metrics, val_metrics) -> dict:
     return {
         "Task":          task,
         "Condition":     condition,
+        "Target":        target_label(task),
         "Algorithm":     algo,
         "Test_MAE_min":  round(test_metrics[0], 2),
         "Test_RMSE_min": round(test_metrics[1], 2),
@@ -92,23 +95,29 @@ def _result_row(task, condition, algo, test_metrics, val_metrics) -> dict:
     }
 
 
-def _mean_baseline(
+def _constant_baselines(
     train_df: DataFrame,
     test_df: DataFrame,
     val_df: DataFrame,
     target_col: str,
-) -> tuple:
-    """Predict the train-set mean of *target_col* for every row."""
-    mean_val = train_df.agg(F.avg(target_col)).first()[0]
-    logger.info("    MeanBaseline: train mean of %s = %.4f", target_col, mean_val)
-
-    test_metrics = _score(
-        test_df.withColumn("prediction", F.lit(float(mean_val))), target_col
-    )
-    val_metrics = _score(
-        val_df.withColumn("prediction", F.lit(float(mean_val))), target_col
-    )
-    return test_metrics, val_metrics
+) -> list:
+    """
+    Constant predictions every model must beat, as (name, test, val) tuples:
+      ZeroBaseline   — 0 min for every flight ("always on time")
+      MedianBaseline — train median (the best constant under MAE)
+      MeanBaseline   — train mean   (the best constant under RMSE)
+    """
+    mean_val = float(train_df.agg(F.avg(target_col)).first()[0])
+    median_val = float(train_df.approxQuantile(target_col, [0.5], 0.001)[0])
+    logger.info("    Baselines: train mean of %s = %.3f, median = %.3f",
+                target_col, mean_val, median_val)
+    out = []
+    for name, value in [("ZeroBaseline", 0.0), ("MedianBaseline", median_val),
+                        ("MeanBaseline", mean_val)]:
+        test_metrics = _score(test_df.withColumn("prediction", F.lit(value)), target_col)
+        val_metrics = _score(val_df.withColumn("prediction", F.lit(value)), target_col)
+        out.append((name, test_metrics, val_metrics))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -136,28 +145,27 @@ def run_ablation(
 
     results: list = []
 
-    for task, target_col in [
-        ("departure", "DepDelay"),
-        ("arrival",   "ArrDelay"),
-    ]:
+    # Departure: minutes late (early = 0); arrival: signed ArrDelay.
+    target_col = TARGET_COL
+    for task in ["departure", "arrival"]:
         for condition, p_cols in [
             ("bts_only",    bts_feature_cols),
             ("bts_weather", weather_feature_cols),
             ("full",        full_feature_cols),
         ]:
             dataset_name = f"{task}_{condition}"
-            ds = spark.read.parquet(str(paths["features"] / dataset_name))
+            ds = add_target(spark.read.parquet(str(paths["features"] / dataset_name)), task)
+            logger.info("  %s | %s | target = %s", task.upper(), condition, target_label(task))
 
             train_df = ds.filter(F.col("data_split") == "train").cache()
             val_df   = ds.filter(F.col("data_split") == "validation").cache()
             test_df  = ds.filter(F.col("data_split") == "test").cache()
 
-            # ----- Mean baseline (before any ML model) -----
-            logger.info("  %s | %s | MeanBaseline…", task.upper(), condition)
-            base_test, base_val = _mean_baseline(train_df, test_df, val_df, target_col)
-            results.append(
-                _result_row(task, condition, "MeanBaseline", base_test, base_val)
-            )
+            # ----- Constant baselines (before any ML model) -----
+            logger.info("  %s | %s | baselines…", task.upper(), condition)
+            for name, base_test, base_val in _constant_baselines(
+                    train_df, test_df, val_df, target_col):
+                results.append(_result_row(task, condition, name, base_test, base_val))
 
             # ----- ML models with CV + hyper-parameter tuning -----
             for algo_name, (make_estimator, param_grid) in ablation_models.items():

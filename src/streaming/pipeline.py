@@ -101,6 +101,11 @@ SCORE_SCHEMA = T.StructType([
     T.StructField("scheduled_departure_utc", T.StringType(),  True),
     T.StructField("p_delayed",               T.DoubleType(),  True),
     T.StructField("expected_delay",      T.DoubleType(),  True),
+    T.StructField("p_late15",                T.DoubleType(),  True),  # P(delay >= 15 min)
+    # Arrival delay for the same flight (same inputs, arrival models)
+    T.StructField("arr_p_delayed",           T.DoubleType(),  True),
+    T.StructField("arr_expected_delay",      T.DoubleType(),  True),
+    T.StructField("arr_p_late15",            T.DoubleType(),  True),
     T.StructField("model_condition",         T.StringType(),  True),
     T.StructField("scored_at",               T.StringType(),  True),
 ])
@@ -210,22 +215,26 @@ def _make_weather_reference(spark: SparkSession, weather_parquet: Path) -> DataF
 
 def _load_hurdle_models(paths: dict, task: str, condition: str) -> tuple:
     """
-    Load the hurdle classifier (+ regressor if present) for *condition*,
-    falling back to bts_weather. Returns (condition, classifier, regressor|None).
+    Load the hurdle classifier (+ regressor and 15-min classifier if present)
+    for *condition*, falling back to bts_weather.
+    Returns (condition, classifier, regressor|None, del15_classifier|None).
     """
     for cond in dict.fromkeys([condition, "bts_weather"]):
         clf_dir = paths["models"] / f"hurdle_{task}_{cond}_classifier"
         if clf_dir.exists():
-            reg_dir = paths["models"] / f"hurdle_{task}_{cond}_regressor"
             logger.info("Loading hurdle classifier from %s…", clf_dir)
             clf = PipelineModel.load(str(clf_dir))
-            reg = None
-            if reg_dir.exists():
-                logger.info("Loading hurdle regressor from %s…", reg_dir)
-                reg = PipelineModel.load(str(reg_dir))
+            optional = []
+            for suffix in ("regressor", "del15"):
+                d = paths["models"] / f"hurdle_{task}_{cond}_{suffix}"
+                if d.exists():
+                    logger.info("Loading hurdle %s from %s…", suffix, d)
+                    optional.append(PipelineModel.load(str(d)))
+                else:
+                    optional.append(None)
             if cond != condition:
                 logger.warning("Hurdle '%s' models not found — using '%s'.", condition, cond)
-            return cond, clf, reg
+            return (cond, clf, *optional)
     raise FileNotFoundError(
         f"No hurdle classifier for task '{task}' under {paths['models']}. Run 'hurdle' first."
     )
@@ -252,9 +261,15 @@ def _make_batch_processor(
     write_to_kafka: bool,
     spark: SparkSession,
     paths: dict,
+    d15_model=None,
+    arr_models: tuple = None,
 ):
     """
     Return a closure for ``writeStream.foreachBatch``.
+
+    *arr_models* = (classifier, regressor|None, del15|None) for the arrival
+    target; when given, every flight is also scored for arrival delay
+    (columns arr_p_delayed, arr_expected_delay, arr_p_late15).
 
     Each batch:
     1. Appends airport ops messages (event_type="ops") to the state table.
@@ -287,6 +302,28 @@ def _make_batch_processor(
     rad = np.pi / 180.0
     get_prob1 = F.udf(lambda v: float(v[1]), T.DoubleType())
     use_full = model_condition == "full"
+    arrival_models = [("arr_", *arr_models)] if arr_models else []
+
+    def _score_target(output, enriched, prefix, clf_m, reg_m, d15_m):
+        """Add {prefix}p_delayed, {prefix}expected_delay, {prefix}p_late15."""
+        p_col, e_col, l_col = f"{prefix}p_delayed", f"{prefix}expected_delay", f"{prefix}p_late15"
+        output = output.join(clf_m.transform(enriched).select(
+            "flight_key", get_prob1("probability").alias(p_col)), "flight_key")
+        if reg_m is not None:
+            len_df = reg_m.transform(enriched).select(
+                "flight_key",
+                F.expm1(F.greatest(F.col("prediction"), F.lit(0.0))).alias("_delay_if_delayed"))
+            output = (output.join(len_df, "flight_key")
+                      .withColumn(e_col, F.col(p_col) * F.col("_delay_if_delayed"))
+                      .drop("_delay_if_delayed"))
+        else:
+            output = output.withColumn(e_col, F.lit(None).cast("double"))
+        if d15_m is not None:
+            output = output.join(d15_m.transform(enriched).select(
+                "flight_key", get_prob1("probability").alias(l_col)), "flight_key")
+        else:
+            output = output.withColumn(l_col, F.lit(None).cast("double"))
+        return output
     ops_cols = ["src_flight_key", "ops_kind", "Origin", "FlightDate", "event_time_sec",
                 *OPS_VALUE_COLS]
 
@@ -388,23 +425,14 @@ def _make_batch_processor(
 
         # ── 4. Hurdle score ────────────────────────────────────────────────
         enriched = enriched.cache()
-        p_df = clf_model.transform(enriched).select(
-            "flight_key", get_prob1("probability").alias("p_delayed"))
         output = enriched.select(
             "flight_key", F.col("FlightDate").cast("string").alias("FlightDate"),
             "Origin", "Dest", "Reporting_Airline", "scheduled_departure_utc",
-        ).join(p_df, "flight_key")
-        if reg_model is not None:
-            len_df = reg_model.transform(enriched).select(
-                "flight_key", F.expm1(F.greatest(F.col("prediction"), F.lit(0.0))).alias("_delay_if_delayed"))
-            output = (
-                output.join(len_df, "flight_key")
-                .withColumn("expected_delay",
-                            F.col("p_delayed") * F.col("_delay_if_delayed"))
-                .drop("_delay_if_delayed")
-            )
-        else:
-            output = output.withColumn("expected_delay", F.lit(None).cast("double"))
+        )
+        # Departure columns keep their names; arrival columns get "arr_".
+        # Both targets use the same 34 inputs, so one feature build serves both.
+        for prefix, clf_m, reg_m, d15_m in [("", clf_model, reg_model, d15_model), *arrival_models]:
+            output = _score_target(output, enriched, prefix, clf_m, reg_m, d15_m)
         output = (
             output
             .withColumn("model_condition", F.lit(model_condition))
@@ -477,7 +505,23 @@ def run_streaming_pipeline(
             f"Weather Parquet not found: {weather_parquet}. Run 'prep' first."
         )
 
-    model_condition, clf_model, reg_model = _load_hurdle_models(paths, task, model_condition)
+    model_condition, clf_model, reg_model, d15_model = _load_hurdle_models(
+        paths, task, model_condition)
+
+    # Also score arrival delay for every departure flight, with the arrival
+    # models of the same feature condition (same inputs, different target).
+    arr_models = None
+    if task == "departure":
+        try:
+            arr_cond, *arr_models = _load_hurdle_models(paths, "arrival", model_condition)
+            if arr_cond != model_condition:
+                logger.warning("Arrival '%s' models missing — not scoring arrival.", model_condition)
+                arr_models = None
+            else:
+                arr_models = tuple(arr_models)
+                logger.info("Arrival delay will be scored too (model: %s).", arr_cond)
+        except FileNotFoundError:
+            logger.warning("No arrival hurdle models — scoring departure only.")
 
     logger.info("Loading static weather reference…")
     weather_df = _make_weather_reference(spark, weather_parquet)
@@ -496,6 +540,7 @@ def run_streaming_pipeline(
     batch_fn = _make_batch_processor(
         weather_df, model_condition, clf_model, reg_model,
         output_dir, state_dir, write_to_kafka, spark, paths,
+        d15_model=d15_model, arr_models=arr_models,
     )
 
     query = (

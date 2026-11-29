@@ -37,6 +37,8 @@ Running
 Public API
 ----------
   run_producer(paths, bootstrap_servers, topic, rate_per_sec, limit, split) -> None
+  replay_flights(flights, paths, bootstrap_servers, topic, rate_per_sec,
+                 progress_cb) -> (n_flights, n_ops)
 """
 
 import json
@@ -181,6 +183,26 @@ def run_producer(
     limit            : number of flights to replay (0 = all in the split)
     split            : 'test' (default, Nov-Dec), 'validation', 'train' or 'all'
     """
+    flights = _load_flights(paths, split, limit)
+    replay_flights(flights, paths=paths, bootstrap_servers=bootstrap_servers,
+                   topic=topic, rate_per_sec=rate_per_sec)
+
+
+def replay_flights(
+    flights: pd.DataFrame,
+    paths: dict = PATHS,
+    bootstrap_servers: str = KAFKA_BOOTSTRAP_SERVERS,
+    topic: str = KAFKA_FLIGHT_TOPIC,
+    rate_per_sec: int = 50,
+    progress_cb=None,
+) -> tuple:
+    """
+    Publish *flights* (rows of a feature set) and their airport ops events.
+
+    Used by run_producer and by the Streamlit UI, which replays a chosen
+    set of test flights. *progress_cb(sent, total)* is called every 200
+    messages and at the end. Returns (n_flights, n_ops).
+    """
     try:
         from kafka import KafkaProducer
     except ImportError:
@@ -189,7 +211,8 @@ def run_producer(
             "Install it with: pip install kafka-python"
         )
 
-    flights = _load_flights(paths, split, limit)
+    if "sched_sec" not in flights.columns:
+        flights = flights.assign(sched_sec=_to_epoch_seconds(flights["scheduled_departure_utc"]))
     messages = _flight_messages(flights) + _ops_messages(paths, set(flights["flight_key"]))
     messages.sort(key=lambda m: (m[0], m[1]))
     n_flights = len(flights)
@@ -234,8 +257,13 @@ def run_producer(
 
         if sent % 5000 == 0:
             logger.info("  Published %d / %d messages…", sent, len(messages))
+        if progress_cb is not None and sent % 200 == 0:
+            progress_cb(sent, len(messages))
 
     producer.flush()
     producer.close()
+    if progress_cb is not None:
+        progress_cb(sent, len(messages))
     logger.info("Producer finished. Published %d flights + %d ops events to '%s'.",
                 n_flights, n_ops, topic)
+    return n_flights, n_ops

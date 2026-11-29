@@ -247,6 +247,11 @@ CV_FOLDS: int = 3
 # Minimum weather coverage rate (fraction) below which weather features are flagged
 MIN_WEATHER_COVERAGE: float = 0.5
 
+# Departure target = minutes late, with early departures counted as 0: an
+# early push-back gains passengers nothing and its size is not predictable at
+# T-2h. Arrival keeps the signed ArrDelay (arriving early is meaningful).
+CLIP_EARLY_DEPARTURES: bool = True
+
 # Delay boundary used consistently across ablation and hurdle models
 DELAY_POSITIVE_THRESHOLD: float = 0.0   # regressor trained on delay > this
 DELAY_BINARY_THRESHOLD:   float = 0.0   # classifier trained on delay > this (aligns with regressor)
@@ -288,6 +293,20 @@ STREAMING_CHECKPOINT: Path = PROJECT_DIR / "data" / "streaming" / "checkpoints"
 # Airport operational events received so far (departures, arrivals, flights
 # starting to wait); the stream rebuilds the same-day airport features from it.
 STREAMING_STATE_DIR:  Path = PROJECT_DIR / "data" / "streaming" / "state" / "airport_ops_events"
+
+# Optional run id (env STREAMING_RUN_ID, set by the Streamlit UI): each run gets
+# its own checkpoint / state / output folders, so a new run starts clean
+# without deleting the previous run's folders.
+_stream_run_id: str = _os.environ.get("STREAMING_RUN_ID", "").strip()
+if _stream_run_id:
+    if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", _stream_run_id):
+        raise ValueError(f"STREAMING_RUN_ID '{_stream_run_id}' must match [A-Za-z0-9_-]{{1,64}}.")
+    # Kept apart from the default folders above so Spark never lists one
+    # run's files while reading another's.
+    _run_dir: Path = PROJECT_DIR / "data" / "streaming" / "runs" / _stream_run_id
+    STREAMING_OUTPUT_DIR = _run_dir / "output" / "scores"
+    STREAMING_CHECKPOINT = _run_dir / "checkpoints"
+    STREAMING_STATE_DIR  = _run_dir / "state" / "airport_ops_events"
 # Hurdle model used for live scoring: "full" (all 34 features, best model)
 # or "bts_weather" (no same-day airport / storm / holiday features).
 STREAMING_MODEL_CONDITION: str = "full"
